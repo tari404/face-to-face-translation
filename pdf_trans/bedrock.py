@@ -30,15 +30,23 @@ def proxies_from_env() -> dict[str, str]:
 
 
 def botocore_client_config():
-    """Optional botocore Config so Bedrock calls use env proxies when set."""
+    """botocore Config for Bedrock Runtime calls.
+
+    The first structured-output request compiles a grammar and can take about
+    90 seconds, so the read timeout stays above that. Retries stay in
+    ``translate()`` rather than stacking on the SDK retry loop.
+    """
     from botocore.config import Config
 
+    kwargs: dict[str, Any] = {
+        "connect_timeout": 10,
+        "read_timeout": 180,
+        "retries": {"max_attempts": 1, "mode": "standard"},
+    }
     proxies = proxies_from_env()
-    kwargs: dict[str, Any] = {}
     if proxies:
         kwargs["proxies"] = proxies
-    # retries still handled in translate(); keep defaults otherwise
-    return Config(**kwargs) if kwargs else Config()
+    return Config(**kwargs)
 
 
 SYSTEM_PROMPT = """You are a professional translator. Translate English PDF text blocks into Simplified Chinese.
@@ -49,10 +57,92 @@ Rules:
 3. Do not translate code, URLs, email addresses, or file paths; keep them as-is.
 4. Preserve list numbering and structural markers.
 5. Do not invent sections. Keep each block's meaning intact.
-6. Respond with JSON only, shaped as:
-{"blocks":[{"id":"...","zh":"..."}],"new_terms":[{"en":"...","zh":"..."}]}
-Every input block id must appear exactly once in blocks.
+6. Output is one JSON object matching the request schema: blocks[{id, zh}] and new_terms[{en, zh}].
+Copy every input block id exactly once. Leave new_terms empty when nothing new is introduced.
+Do not add markdown fences, commentary, or extra keys.
 """
+
+# Static schema so Bedrock can reuse the compiled grammar (cached ~24h per account).
+# Per-request ids stay in the prompt; putting them in the schema would recompile every chunk.
+TRANSLATION_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["blocks", "new_terms"],
+    "properties": {
+        "blocks": {
+            "type": "array",
+            "description": "One Simplified Chinese translation for every input block.",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["id", "zh"],
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "Input block id, copied exactly.",
+                    },
+                    "zh": {
+                        "type": "string",
+                        "description": "Simplified Chinese translation of that block.",
+                    },
+                },
+            },
+        },
+        "new_terms": {
+            "type": "array",
+            "description": "Terms introduced for the first time in this response. Empty if none.",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["en", "zh"],
+                "properties": {
+                    "en": {
+                        "type": "string",
+                        "description": "English term as it appears in the source.",
+                    },
+                    "zh": {
+                        "type": "string",
+                        "description": "Simplified Chinese rendering of the term.",
+                    },
+                },
+            },
+        },
+    },
+}
+
+_TRANSLATION_SCHEMA_JSON = json.dumps(
+    TRANSLATION_SCHEMA, ensure_ascii=False, separators=(",", ":")
+)
+
+
+def structured_output_config() -> dict[str, Any]:
+    """Converse ``outputConfig`` that constrains the translation to TRANSLATION_SCHEMA."""
+    return {
+        "textFormat": {
+            "type": "json_schema",
+            "structure": {
+                "jsonSchema": {
+                    "name": "pdf_trans_translation",
+                    "description": (
+                        "Simplified Chinese translations for each source block, "
+                        "plus terms introduced for the first time."
+                    ),
+                    "schema": _TRANSLATION_SCHEMA_JSON,
+                }
+            },
+        }
+    }
+
+
+def response_max_tokens(blocks: list[dict[str, str]], *, floor: int = 4096) -> int:
+    """Output cap large enough to finish the JSON object.
+
+    Claude counts about one token per CJK character. Budget the translation at
+    the source length, plus JSON scaffolding, and stay under typical model limits.
+    """
+    source_chars = sum(len(b.get("text_en") or "") for b in blocks)
+    needed = source_chars + 64 * len(blocks) + 256
+    return min(32768, max(floor, needed))
 
 
 class Translator(Protocol):
@@ -122,6 +212,38 @@ def extract_json(text: str) -> dict[str, Any]:
         if not m:
             raise
         return json.loads(m.group(0))
+
+
+_COMPLETE_STOPS = {"end_turn", "stop_sequence"}
+
+
+def parse_structured_response(resp: dict[str, Any]) -> dict[str, Any]:
+    """Read a schema-constrained Converse response.
+
+    A ``max_tokens`` or refusal stop leaves incomplete or non-JSON text even
+    when structured outputs is on. Those responses are not translations.
+    """
+    stop = resp.get("stopReason") or ""
+    if stop == "max_tokens":
+        raise RuntimeError(
+            "Bedrock hit maxTokens before the structured JSON was complete"
+        )
+    if stop in {"guardrail_intervened", "content_filtered"}:
+        raise RuntimeError(f"Bedrock refused the request ({stop})")
+    if stop not in _COMPLETE_STOPS:
+        raise RuntimeError(f"malformed_model_output: stopReason={stop or 'missing'}")
+    parts = resp.get("output", {}).get("message", {}).get("content") or []
+    text = "".join(
+        p.get("text", "") for p in parts if isinstance(p, dict) and "text" in p
+    )
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("translation response must be a JSON object")
+    blocks = data.get("blocks")
+    terms = data.get("new_terms")
+    if not isinstance(blocks, list) or not isinstance(terms, list):
+        raise ValueError("translation response missing blocks or new_terms")
+    return data
 
 
 class MockTranslator:
@@ -207,11 +329,13 @@ class BedrockTranslator:
                             "content": [{"text": user_text}],
                         }
                     ],
-                    inferenceConfig={"temperature": self.config.temperature},
+                    inferenceConfig={
+                        "temperature": self.config.temperature,
+                        "maxTokens": response_max_tokens(blocks),
+                    },
+                    outputConfig=structured_output_config(),
                 )
-                parts = resp.get("output", {}).get("message", {}).get("content") or []
-                text = "".join(p.get("text", "") for p in parts if "text" in p)
-                parsed = extract_json(text)
+                parsed = parse_structured_response(resp)
                 usage = resp.get("usage") or {}
                 return parsed, {
                     "input_tokens": int(usage.get("inputTokens") or 0),
@@ -226,7 +350,15 @@ class BedrockTranslator:
                     or "Throttling" in msg
                     or "TooManyRequests" in msg
                     or "ServiceUnavailable" in name
-                    or "5" == getattr(e, "response", {}).get("ResponseMetadata", {}).get("HTTPStatusCode", 0).__str__()[:1]
+                    or "malformed_model_output" in msg
+                    or isinstance(e, json.JSONDecodeError)
+                    or name
+                    in {
+                        "ReadTimeoutError",
+                        "ConnectTimeoutError",
+                        "EndpointConnectionError",
+                        "ConnectionClosedError",
+                    }
                 )
                 # Also retry on HTTP 5xx via response meta when present
                 status = None

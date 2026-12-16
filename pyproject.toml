@@ -10,11 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "Felix Cai" }]
-dependencies = [
-  "pymupdf>=1.24.0",
-  "boto3>=1.34.0",
-  "PyYAML>=6.0",
-]
+dependencies = ["pymupdf>=1.24.0", "boto3>=1.34.0", "PyYAML>=6.0"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]

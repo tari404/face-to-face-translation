@@ -35,7 +35,7 @@ export HTTPS_PROXY=http://127.0.0.1:7890
 pdf-trans init ./book.pdf --out ./work/book \
   --pages 10-12 \
   --glossary ./fixtures/glossary_seed.csv \
-  --region us-east-1 \
+  --region ap-southeast-1 \
   --model-id global.anthropic.claude-sonnet-4-6
 # Or pin a named profile:  --aws-profile my-bedrock
 
@@ -61,7 +61,7 @@ pdf-trans resume ./work/book
 
 ```bash
 export HTTPS_PROXY=http://127.0.0.1:7890   # if your network needs it
-pdf-trans init ./your.pdf --out ./work/smoke --pages 1-2 --region us-east-1
+pdf-trans init ./your.pdf --out ./work/smoke --pages 1-2 --region ap-southeast-1
 pdf-trans run ./work/smoke
 pdf-trans status ./work/smoke
 # Confirm out/translated.pdf has 2 pages and report.md lists input/output/total tokens

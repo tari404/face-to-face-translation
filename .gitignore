@@ -6,6 +6,7 @@ __pycache__/
 dist/
 build/
 work/
+books/
 .jobs/
 *.otf
 *.ttc
