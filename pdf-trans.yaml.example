@@ -1,5 +1,5 @@
 provider: bedrock
-aws_profile: default
+# aws_profile: null   # optional; omit / null → default credential chain
 region: us-east-1
 model_id: global.anthropic.claude-sonnet-4-6
 pages: null

@@ -23,14 +23,21 @@ pip install -e ".[dev]"
 
 ## Quick start (live Bedrock)
 
+`--aws-profile` is **optional**. Omit it to use the default AWS credential chain (env vars, `~/.aws/credentials` default profile, SSO, instance/task role, …).
+
 ```bash
+# Optional: route Bedrock HTTPS through a local proxy (region restrictions)
+export HTTPS_PROXY=http://127.0.0.1:7890
+# export HTTP_PROXY=http://127.0.0.1:7890   # if needed
+# export NO_PROXY=localhost,127.0.0.1       # if needed
+
 # 1) Init a job for pages 10–12 only (output PDF will contain only those pages)
 pdf-trans init ./book.pdf --out ./work/book \
   --pages 10-12 \
   --glossary ./fixtures/glossary_seed.csv \
-  --aws-profile default \
   --region us-east-1 \
   --model-id global.anthropic.claude-sonnet-4-6
+# Or pin a named profile:  --aws-profile my-bedrock
 
 # 2) Run the pipeline
 pdf-trans run ./work/book --concurrency 4
@@ -53,8 +60,8 @@ pdf-trans resume ./work/book
 ### Page-range smoke test (Felix)
 
 ```bash
-pdf-trans init ./your.pdf --out ./work/smoke --pages 1-2 \
-  --aws-profile YOUR_PROFILE --region us-east-1
+export HTTPS_PROXY=http://127.0.0.1:7890   # if your network needs it
+pdf-trans init ./your.pdf --out ./work/smoke --pages 1-2 --region us-east-1
 pdf-trans run ./work/smoke
 pdf-trans status ./work/smoke
 # Confirm out/translated.pdf has 2 pages and report.md lists input/output/total tokens
@@ -83,7 +90,9 @@ pdf-trans status ./work/demo
 | `pdf-trans status DIR` | Phase, blocks/chunks, **input/output/total tokens** |
 | `pdf-trans export-sidecar DIR` | Write `out/sidecar.jsonl` |
 
-Common flags: `--pages`, `--aws-profile`, `--region`, `--model-id`, `--glossary`, `--concurrency`, `--dry-run`, `--from extract|segment|translate|layout|render`.
+Common flags: `--pages`, `--region`, `--model-id`, `--glossary`, `--concurrency`, `--dry-run`, `--from extract|segment|translate|layout|render`. Optional: `--aws-profile`.
+
+Proxy is **env-only** (no CLI flag): set `HTTPS_PROXY` (and optionally `HTTP_PROXY` / `NO_PROXY`); the Bedrock client picks them up via botocore.
 
 ## Job layout
 
@@ -103,10 +112,12 @@ work/book/
   out/sidecar.jsonl
 ```
 
-## Auth notes
+## Auth & proxy notes
 
-- No app-managed secrets. Uses **boto3 default credential chain** or `--aws-profile`.
-- Ensure the profile can invoke Bedrock in `--region` for model `global.anthropic.claude-sonnet-4-6`.
+- No app-managed secrets. **`--aws-profile` is optional**; omit it to use the **boto3 default credential chain**.
+- Pass `--aws-profile NAME` only when you need a non-default shared-config profile.
+- Bedrock HTTP(S) honors **`HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`** (standard env vars; no extra flags). Useful when direct regional access is blocked.
+- Ensure credentials can invoke Bedrock in `--region` for model `global.anthropic.claude-sonnet-4-6`.
 - This environment cannot fully smoke-test your Bedrock auth; run the page-range test on your machine.
 
 ## Tests

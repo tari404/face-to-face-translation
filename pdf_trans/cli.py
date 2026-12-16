@@ -14,7 +14,14 @@ from pdf_trans.report import format_status, write_sidecar
 
 
 def _add_aws_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--aws-profile", default=None, help="AWS profile (default credential chain if omitted)")
+    p.add_argument(
+        "--aws-profile",
+        default=None,
+        help=(
+            "Optional AWS shared-config profile. If omitted, uses the default "
+            "credential chain (env vars, default profile, instance/task role, etc.)."
+        ),
+    )
     p.add_argument("--region", default=DEFAULT_REGION, help=f"AWS region (default {DEFAULT_REGION})")
     p.add_argument(
         "--model-id",

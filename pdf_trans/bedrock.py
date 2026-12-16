@@ -4,12 +4,41 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import time
 from dataclasses import dataclass
 from typing import Any, Protocol
 
 from pdf_trans import DEFAULT_MODEL_ID, DEFAULT_REGION
+
+
+def proxies_from_env() -> dict[str, str]:
+    """Build a botocore ``proxies`` dict from standard env vars.
+
+    Honors ``HTTPS_PROXY`` / ``HTTP_PROXY`` (and lowercase variants).
+    ``NO_PROXY`` / ``no_proxy`` are left in the environment for urllib3/botocore.
+    """
+    proxies: dict[str, str] = {}
+    http = os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy")
+    https = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+    if http:
+        proxies["http"] = http
+    if https:
+        proxies["https"] = https
+    return proxies
+
+
+def botocore_client_config():
+    """Optional botocore Config so Bedrock calls use env proxies when set."""
+    from botocore.config import Config
+
+    proxies = proxies_from_env()
+    kwargs: dict[str, Any] = {}
+    if proxies:
+        kwargs["proxies"] = proxies
+    # retries still handled in translate(); keep defaults otherwise
+    return Config(**kwargs) if kwargs else Config()
 
 
 SYSTEM_PROMPT = """You are a professional translator. Translate English PDF text blocks into Simplified Chinese.
@@ -140,15 +169,20 @@ class BedrockTranslator:
             return self._client
         import boto3
 
+        # Prefer explicit env proxies (HTTPS_PROXY / HTTP_PROXY) for region-
+        # restricted networks; NO_PROXY stays in the process env for urllib3.
+        config = botocore_client_config()
         if self.config.aws_profile:
             session = boto3.Session(profile_name=self.config.aws_profile)
-            self._client = session.client(
-                "bedrock-runtime", region_name=self.config.region
-            )
         else:
-            self._client = boto3.client(
-                "bedrock-runtime", region_name=self.config.region
-            )
+            # Default credential chain: env vars, shared config/credentials,
+            # SSO, instance/task role, etc.
+            session = boto3.Session()
+        self._client = session.client(
+            "bedrock-runtime",
+            region_name=self.config.region,
+            config=config,
+        )
         return self._client
 
     def translate(
