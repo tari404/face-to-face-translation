@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+work/
+books/
+.jobs/
+*.otf
+*.ttc
+*.ttf
+!fonts/README.md
+.DS_Store

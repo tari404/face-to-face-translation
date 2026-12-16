@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pdf-trans"
+version = "0.1.0"
+description = "Local CLI: English PDF → Chinese-only PDF via Amazon Bedrock"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Felix Cai" }]
+dependencies = ["pymupdf>=1.24.0", "boto3>=1.34.0", "PyYAML>=6.0"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+pdf-trans = "pdf_trans.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["pdf_trans*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
