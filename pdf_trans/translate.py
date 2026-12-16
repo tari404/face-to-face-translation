@@ -1,4 +1,4 @@
-"""Translate blocks via Bedrock/mock with disk cache, rate limit, glossary."""
+"""Translate units via Bedrock/mock with disk cache and rate limit (no glossary)."""
 
 from __future__ import annotations
 
@@ -9,31 +9,28 @@ from pathlib import Path
 from threading import Lock
 from typing import Any
 
+from pdf_trans import PAGE_BREAK_MARKER
 from pdf_trans.bedrock import BedrockConfig, cache_key, make_translator
-from pdf_trans.glossary import TermBank
 from pdf_trans.job import Job
 from pdf_trans.segment import load_blocks, save_blocks
 
 
 def _approx_tokens(text: str) -> int:
-    # Rough EN heuristic; enough for packing budgets
     return max(1, len(text) // 4)
 
 
 def _source_text(block: dict[str, Any]) -> str:
-    if block.get("text_en_full") and block.get("cross_page_part") == 0:
-        return block["text_en_full"]
     return block.get("text_en") or ""
 
 
 def translation_units(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Blocks that need a Bedrock call (skip deferred cross-page parts)."""
+    """Blocks that need a Bedrock call."""
     units = []
     for b in blocks:
-        if b.get("role") in ("header", "footer"):
-            # Still translate headers/footers once
-            pass
-        if b.get("defer_translate"):
+        role = b.get("role")
+        if role in ("junk", "image_skip", "page_break"):
+            continue
+        if b.get("status") == "skip":
             continue
         if not (_source_text(b) or "").strip():
             continue
@@ -48,7 +45,6 @@ def pack_chunks(
     cur: list[dict[str, Any]] = []
     used = 0
     for b in units:
-        # Cross-page group is atomic — never split away from its packing, but alone OK
         t = _approx_tokens(_source_text(b))
         if cur and used + t > budget:
             chunks.append(cur)
@@ -94,10 +90,6 @@ def run_translate(job: Job, *, from_scratch: bool = False) -> None:
     meta = job.load_meta()
     state = job.load_state()
     blocks = load_blocks(job)
-    bank = TermBank(job.terms_path)
-    seed = meta.get("seed_glossary")
-    if seed and Path(seed).exists() and not bank.terms:
-        bank.load_seed_csv(Path(seed))
 
     dry_run = bool(meta.get("dry_run"))
     translator = make_translator(
@@ -120,29 +112,11 @@ def run_translate(job: Job, *, from_scratch: bool = False) -> None:
     concurrency = max(1, int(meta.get("concurrency") or 4))
     limiter = RateLimiter(min_interval=0.08)
     lock = Lock()
-    conflicts: list[str] = []
 
     def process_chunk(idx: int, chunk: list[dict[str, Any]]) -> dict[str, Any]:
         texts = [_source_text(b) for b in chunk]
         joined = "\n".join(texts)
-        # Snapshot glossary hits under lock for stable cache key + prompt
-        with lock:
-            gloss_hits: list[dict[str, Any]] = []
-            seen = set()
-            for t in texts:
-                for h in bank.hits_for(t):
-                    k = h["en"].lower()
-                    if k not in seen:
-                        seen.add(k)
-                        gloss_hits.append(h)
-
-        key = cache_key(
-            joined,
-            meta["model_id"],
-            meta["prompt_ver"],
-            meta["glossary_ver"],
-            gloss_hits,
-        )
+        key = cache_key(joined, meta["model_id"], meta["prompt_ver"])
         cache_path = _chunk_cache_path(job, key)
         cached = None if from_scratch else _load_cache(cache_path)
         if cached and cached.get("response"):
@@ -153,14 +127,12 @@ def run_translate(job: Job, *, from_scratch: bool = False) -> None:
                 "response": cached["response"],
                 "usage": {"input_tokens": 0, "output_tokens": 0},
                 "block_ids": [b["id"] for b in chunk],
-                "gloss_hits": gloss_hits,
             }
 
         req_blocks = [{"id": b["id"], "text_en": _source_text(b)} for b in chunk]
         limiter.wait()
         parsed, usage = translator.translate(
             blocks=req_blocks,
-            glossary=gloss_hits,
             domain=meta.get("domain"),
         )
         _save_cache(
@@ -168,7 +140,6 @@ def run_translate(job: Job, *, from_scratch: bool = False) -> None:
             {
                 "key": key,
                 "block_ids": [b["id"] for b in chunk],
-                "glossary": gloss_hits,
                 "response": parsed,
                 "usage": usage,
             },
@@ -180,7 +151,6 @@ def run_translate(job: Job, *, from_scratch: bool = False) -> None:
             "response": parsed,
             "usage": usage,
             "block_ids": [b["id"] for b in chunk],
-            "gloss_hits": gloss_hits,
         }
 
     results: list[dict[str, Any]] = []
@@ -189,10 +159,7 @@ def run_translate(job: Job, *, from_scratch: bool = False) -> None:
         for fut in as_completed(futs):
             results.append(fut.result())
 
-    # Apply in stable chunk order
     results.sort(key=lambda r: r["idx"])
-    done = 0
-    failed = 0
 
     for r in results:
         resp = r["response"] or {}
@@ -218,52 +185,32 @@ def run_translate(job: Job, *, from_scratch: bool = False) -> None:
                 if not b:
                     continue
                 zh = zh_map.get(bid)
-                if zh:
+                if zh is not None:
                     b["text_zh"] = zh
                     b["status"] = "done"
-                    done += 1
                 else:
                     b["status"] = "failed"
-                    failed += 1
                     state.errors.append(f"missing translation for {bid}")
 
-            # Propagate cross-page group translation to deferred part
-            for bid in r["block_ids"]:
-                b = by_id.get(bid)
-                if not b or not b.get("cross_page_group_id"):
-                    continue
-                if b.get("cross_page_part") != 0:
-                    continue
-                gid = b["cross_page_group_id"]
-                for other in blocks:
-                    if (
-                        other.get("cross_page_group_id") == gid
-                        and other.get("cross_page_part") == 1
-                    ):
-                        other["text_zh"] = b.get("text_zh")
-                        other["status"] = b.get("status")
-                        other["shared_translation"] = True
-
-            conf = bank.merge_new_terms(resp.get("new_terms") or [])
-            conflicts.extend(conf)
-            for h in r.get("gloss_hits") or []:
-                if not h.get("already_introduced"):
-                    bank.mark_introduced(h["en"])
-
             state.chunks_done += 1
-            bank.save()
             job.save_state(state)
 
-    # Also mark deferred blocks counted
+    # Ensure page-break markers stay as-is
     for b in blocks:
-        if b.get("defer_translate") and b.get("status") == "done":
-            done += 1
+        if b.get("role") == "page_break":
+            b["text_zh"] = b.get("text_zh") or PAGE_BREAK_MARKER
+            b["status"] = "done"
 
-    state.blocks_done = sum(1 for b in blocks if b.get("status") == "done")
-    state.blocks_failed = sum(1 for b in blocks if b.get("status") == "failed")
+    state.blocks_done = sum(
+        1
+        for b in blocks
+        if b.get("role") in ("paragraph", "heading") and b.get("status") == "done"
+    )
+    state.blocks_failed = sum(
+        1
+        for b in blocks
+        if b.get("role") in ("paragraph", "heading") and b.get("status") == "failed"
+    )
     state.phase = "translate"
-    if conflicts:
-        state.errors.extend(f"glossary conflict: {c}" for c in conflicts[:20])
     save_blocks(job, blocks)
-    bank.save()
     job.save_state(state)

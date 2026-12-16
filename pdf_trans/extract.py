@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 from typing import Any
 
 import pymupdf as fitz
@@ -16,10 +15,19 @@ def extract_page(doc: fitz.Document, page_index0: int) -> dict[str, Any]:
     page_no = page_index0 + 1
     d = page.get_text("dict", flags=fitz.TEXT_PRESERVE_WHITESPACE)
     spans: list[dict[str, Any]] = []
+    images: list[dict[str, Any]] = []
     char_count = 0
 
     for bi, block in enumerate(d.get("blocks") or []):
         if block.get("type") != 0:
+            bbox = list(block.get("bbox") or [0, 0, 0, 0])
+            images.append(
+                {
+                    "id": f"p{page_no}-img{bi}",
+                    "bbox": bbox,
+                    "kind": "image",
+                }
+            )
             continue
         for li, line in enumerate(block.get("lines") or []):
             for si, span in enumerate(line.get("spans") or []):
@@ -50,6 +58,7 @@ def extract_page(doc: fitz.Document, page_index0: int) -> dict[str, Any]:
         "needs_ocr": image_only,
         "image_only": image_only,
         "spans": spans,
+        "images": images,
     }
 
 
@@ -67,7 +76,9 @@ def run_extract(job: Job) -> list[int]:
             if data["needs_ocr"]:
                 needs_ocr.append(page_no)
             out = job.extract_dir / f"page-{page_no:04d}.json"
-            out.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            out.write_text(
+                json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
     finally:
         doc.close()
 

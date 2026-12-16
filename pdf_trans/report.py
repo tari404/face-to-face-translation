@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any
 
-from pdf_trans.glossary import TermBank
 from pdf_trans.job import Job
 from pdf_trans.segment import load_blocks
 
@@ -18,12 +16,13 @@ def write_sidecar(job: Job) -> None:
                 json.dumps(
                     {
                         "page": b.get("page"),
+                        "pages": b.get("pages"),
                         "block_id": b.get("id"),
                         "role": b.get("role"),
                         "en": b.get("text_en"),
                         "zh": b.get("text_zh"),
                         "status": b.get("status"),
-                        "cross_page_group_id": b.get("cross_page_group_id"),
+                        "stitched": bool(b.get("stitched")),
                     },
                     ensure_ascii=False,
                 )
@@ -34,15 +33,17 @@ def write_sidecar(job: Job) -> None:
 def write_report(job: Job, font_warnings: list[str] | None = None) -> None:
     meta = job.load_meta()
     state = job.load_state()
-    bank = TermBank(job.terms_path)
-    stats = bank.stats()
     pages = meta.get("pages") or []
     tokens = state.tokens
+    blocks = load_blocks(job)
+    skipped = sum(1 for b in blocks if b.get("role") == "image_skip")
+    page_breaks = sum(1 for b in blocks if b.get("role") == "page_break")
 
     lines = [
         "# pdf-trans report",
         "",
-        f"- **page_range**: `{meta.get('pages_label')}` ({len(pages)} pages in output)",
+        f"- **page_range**: `{meta.get('pages_label')}` ({len(pages)} source pages)",
+        f"- **primary_output**: `{job.output_md.name}` (Chinese Markdown)",
         f"- **model_id**: `{meta.get('model_id')}`",
         f"- **region**: `{meta.get('region')}`",
         f"- **aws_profile**: `{meta.get('aws_profile') or '(default credential chain)'}`",
@@ -59,30 +60,19 @@ def write_report(job: Job, font_warnings: list[str] | None = None) -> None:
         "",
         "## Blocks",
         "",
-        f"- total: {state.blocks_total}",
+        f"- translate units total: {state.blocks_total}",
         f"- done: {state.blocks_done}",
         f"- failed: {state.blocks_failed}",
         f"- chunks: {state.chunks_done}/{state.chunks_total}",
+        f"- image/OCR skips: {skipped}",
+        f"- page-break markers: {page_breaks}",
+        f"- cross-page stitches: {meta.get('cross_page_stitches', 0)}",
         "",
-        "## Layout / OCR",
+        "## OCR",
         "",
         f"- needs_ocr pages: {state.needs_ocr_pages or 'none'}",
-        f"- cross_page_reflow: {state.cross_page_reflow}",
-        f"- overflow_blocks: {state.overflow_blocks}",
-        f"- cross_page_groups (segment): {meta.get('cross_page_groups', 0)}",
-        "",
-        "## Glossary",
-        "",
-        f"- terms total: {stats['total']}",
-        f"- introduced: {stats['introduced']}",
-        f"- conflicts: {stats['conflicts']}",
         "",
     ]
-    if font_warnings:
-        lines.extend(["## Fonts", ""])
-        for w in font_warnings:
-            lines.append(f"- {w}")
-        lines.append("")
     if state.errors:
         lines.extend(["## Notes / errors", ""])
         for e in state.errors[:50]:
@@ -96,6 +86,7 @@ def format_status(job: Job) -> str:
     meta = job.load_meta()
     state = job.load_state()
     t = state.tokens
+    out = str(job.output_md) if job.output_md.exists() else "(pending)"
     return "\n".join(
         [
             f"job={job.root}",
@@ -104,6 +95,7 @@ def format_status(job: Job) -> str:
             f"blocks={state.blocks_done}/{state.blocks_total}  failed={state.blocks_failed}",
             f"chunks={state.chunks_done}/{state.chunks_total}",
             f"tokens: input={t.input}  output={t.output}  total={t.total}  (cache_hits={t.cache_hits}, calls={t.calls})",
+            f"output_md={out}",
             f"needs_ocr={state.needs_ocr_pages or []}",
             f"updated_at={state.updated_at}",
         ]

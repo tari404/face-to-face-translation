@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from pdf_trans import DEFAULT_MODEL_ID, DEFAULT_REGION, GLOSSARY_VER, PROMPT_VER
+from pdf_trans import DEFAULT_MODEL_ID, DEFAULT_REGION, PROMPT_VER
 from pdf_trans.pages import pages_label, parse_pages
 
 PHASES = (
@@ -18,8 +18,7 @@ PHASES = (
     "extract",
     "segment",
     "translate",
-    "layout",
-    "render",
+    "compose",
     "done",
 )
 
@@ -129,14 +128,6 @@ class Job:
         return self.root / "translate"
 
     @property
-    def glossary_dir(self) -> Path:
-        return self.root / "glossary"
-
-    @property
-    def layout_dir(self) -> Path:
-        return self.root / "layout"
-
-    @property
     def out_dir(self) -> Path:
         return self.root / "out"
 
@@ -149,12 +140,8 @@ class Job:
         return self.segment_dir / "blocks.jsonl"
 
     @property
-    def terms_path(self) -> Path:
-        return self.glossary_dir / "terms.json"
-
-    @property
-    def output_pdf(self) -> Path:
-        return self.out_dir / "translated.pdf"
+    def output_md(self) -> Path:
+        return self.out_dir / "translated.md"
 
     @property
     def report_path(self) -> Path:
@@ -169,8 +156,6 @@ class Job:
             self.extract_dir,
             self.segment_dir,
             self.translate_dir,
-            self.glossary_dir,
-            self.layout_dir,
             self.out_dir,
         ):
             d.mkdir(parents=True, exist_ok=True)
@@ -206,7 +191,6 @@ class Job:
         out_dir: Path,
         *,
         pages: str | None = None,
-        glossary: Path | None = None,
         aws_profile: str | None = None,
         region: str = DEFAULT_REGION,
         model_id: str = DEFAULT_MODEL_ID,
@@ -243,22 +227,13 @@ class Job:
             "region": region,
             "model_id": model_id,
             "prompt_ver": PROMPT_VER,
-            "glossary_ver": GLOSSARY_VER,
             "domain": domain,
             "dry_run": dry_run,
             "concurrency": concurrency,
+            "output": "markdown",
             "created_at": utc_now(),
-            "seed_glossary": None,
         }
-
-        if glossary:
-            glossary = Path(glossary).resolve()
-            dest = job.glossary_dir / "seed.csv"
-            shutil.copy2(glossary, dest)
-            meta["seed_glossary"] = str(dest)
 
         job.save_meta(meta)
         job.save_state(JobState(phase="init"))
-        if not job.terms_path.exists():
-            job.terms_path.write_text("{}\n", encoding="utf-8")
         return job

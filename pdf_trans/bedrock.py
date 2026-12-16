@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from pdf_trans import DEFAULT_MODEL_ID, DEFAULT_REGION
+from pdf_trans import DEFAULT_MODEL_ID, DEFAULT_REGION, PAGE_BREAK_MARKER
 
 
 def proxies_from_env() -> dict[str, str]:
@@ -49,25 +49,23 @@ def botocore_client_config():
     return Config(**kwargs)
 
 
-SYSTEM_PROMPT = """You are a professional translator. Translate English PDF text blocks into Simplified Chinese.
+SYSTEM_PROMPT = f"""You are a professional translator. Translate English PDF excerpt blocks into Simplified Chinese Markdown-friendly prose.
 
 Rules:
-1. Output language: Chinese only (no bilingual body layout).
-2. Terminology: if a glossary entry has already_introduced=false (or is a new proper noun/term not yet introduced), write the first mention as 中文(English). If already_introduced=true, write Chinese only — never repeat English in parentheses.
-3. Do not translate code, URLs, email addresses, or file paths; keep them as-is.
-4. Preserve list numbering and structural markers.
-5. Do not invent sections. Keep each block's meaning intact.
-6. Output is one JSON object matching the request schema: blocks[{id, zh}] and new_terms[{en, zh}].
-Copy every input block id exactly once. Leave new_terms empty when nothing new is introduced.
-Do not add markdown fences, commentary, or extra keys.
+1. Output language: Simplified Chinese only for each block's zh field.
+2. Translate freely and naturally. Do NOT force first-mention forms like 中文(English) unless the source itself needs a rare proper-noun gloss.
+3. Ignore junk that leaked into paragraphs: standalone page numbers, running headers/footers, and similar noise.
+4. The marker {PAGE_BREAK_MARKER} is a soft page boundary inserted by the extractor — do not treat it as content to translate; if a block is only that marker, copy it unchanged.
+5. Do not invent sections. Keep each block's meaning intact. Preserve list numbering when present.
+6. Do not translate code, URLs, email addresses, or file paths; keep them as-is.
+7. Output one JSON object matching the schema: blocks[{{id, zh}}]. Copy every input block id exactly once. No markdown fences, commentary, or extra keys.
 """
 
 # Static schema so Bedrock can reuse the compiled grammar (cached ~24h per account).
-# Per-request ids stay in the prompt; putting them in the schema would recompile every chunk.
 TRANSLATION_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["blocks", "new_terms"],
+    "required": ["blocks"],
     "properties": {
         "blocks": {
             "type": "array",
@@ -88,25 +86,6 @@ TRANSLATION_SCHEMA: dict[str, Any] = {
                 },
             },
         },
-        "new_terms": {
-            "type": "array",
-            "description": "Terms introduced for the first time in this response. Empty if none.",
-            "items": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["en", "zh"],
-                "properties": {
-                    "en": {
-                        "type": "string",
-                        "description": "English term as it appears in the source.",
-                    },
-                    "zh": {
-                        "type": "string",
-                        "description": "Simplified Chinese rendering of the term.",
-                    },
-                },
-            },
-        },
     },
 }
 
@@ -123,10 +102,7 @@ def structured_output_config() -> dict[str, Any]:
             "structure": {
                 "jsonSchema": {
                     "name": "pdf_trans_translation",
-                    "description": (
-                        "Simplified Chinese translations for each source block, "
-                        "plus terms introduced for the first time."
-                    ),
+                    "description": "Simplified Chinese translations for each source block.",
                     "schema": _TRANSLATION_SCHEMA_JSON,
                 }
             },
@@ -135,11 +111,7 @@ def structured_output_config() -> dict[str, Any]:
 
 
 def response_max_tokens(blocks: list[dict[str, str]], *, floor: int = 4096) -> int:
-    """Output cap large enough to finish the JSON object.
-
-    Claude counts about one token per CJK character. Budget the translation at
-    the source length, plus JSON scaffolding, and stay under typical model limits.
-    """
+    """Output cap large enough to finish the JSON object."""
     source_chars = sum(len(b.get("text_en") or "") for b in blocks)
     needed = source_chars + 64 * len(blocks) + 256
     return min(32768, max(floor, needed))
@@ -150,7 +122,6 @@ class Translator(Protocol):
         self,
         *,
         blocks: list[dict[str, str]],
-        glossary: list[dict[str, Any]],
         domain: str | None = None,
     ) -> tuple[dict[str, Any], dict[str, int]]:
         """Return (parsed_json, usage_dict with input_tokens/output_tokens)."""
@@ -167,32 +138,25 @@ class BedrockConfig:
 
 def build_user_payload(
     blocks: list[dict[str, str]],
-    glossary: list[dict[str, Any]],
     domain: str | None = None,
 ) -> str:
     payload = {
         "domain": domain or "general",
-        "glossary": glossary,
         "blocks": blocks,
-        "instruction": "Translate each block to Chinese per system rules. Return JSON only.",
+        "instruction": (
+            "Translate each block to Simplified Chinese per system rules. "
+            f"Ignore page-number junk; leave {PAGE_BREAK_MARKER} unchanged if present alone."
+        ),
     }
     return json.dumps(payload, ensure_ascii=False)
 
 
-def cache_key(
-    text_en: str,
-    model_id: str,
-    prompt_ver: str,
-    glossary_ver: str,
-    glossary_subset: list[dict[str, Any]],
-) -> str:
+def cache_key(text_en: str, model_id: str, prompt_ver: str) -> str:
     blob = json.dumps(
         {
             "text": text_en,
             "model": model_id,
             "prompt_ver": prompt_ver,
-            "glossary_ver": glossary_ver,
-            "glossary": glossary_subset,
         },
         ensure_ascii=False,
         sort_keys=True,
@@ -218,11 +182,7 @@ _COMPLETE_STOPS = {"end_turn", "stop_sequence"}
 
 
 def parse_structured_response(resp: dict[str, Any]) -> dict[str, Any]:
-    """Read a schema-constrained Converse response.
-
-    A ``max_tokens`` or refusal stop leaves incomplete or non-JSON text even
-    when structured outputs is on. Those responses are not translations.
-    """
+    """Read a schema-constrained Converse response."""
     stop = resp.get("stopReason") or ""
     if stop == "max_tokens":
         raise RuntimeError(
@@ -240,9 +200,8 @@ def parse_structured_response(resp: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError("translation response must be a JSON object")
     blocks = data.get("blocks")
-    terms = data.get("new_terms")
-    if not isinstance(blocks, list) or not isinstance(terms, list):
-        raise ValueError("translation response missing blocks or new_terms")
+    if not isinstance(blocks, list):
+        raise ValueError("translation response missing blocks")
     return data
 
 
@@ -253,29 +212,19 @@ class MockTranslator:
         self,
         *,
         blocks: list[dict[str, str]],
-        glossary: list[dict[str, Any]],
         domain: str | None = None,
     ) -> tuple[dict[str, Any], dict[str, int]]:
-        gloss_map = {g["en"].lower(): g for g in glossary if g.get("en")}
         out_blocks = []
-        new_terms: list[dict[str, str]] = []
         for b in blocks:
             en = b["text_en"]
-            prefix_parts: list[str] = []
-            for key, g in gloss_map.items():
-                if key not in en.lower() or not g.get("zh"):
-                    continue
-                if not g.get("already_introduced"):
-                    prefix_parts.append(f"{g['zh']}({g['en']})")
-                    new_terms.append({"en": g["en"], "zh": g["zh"]})
-                else:
-                    prefix_parts.append(str(g["zh"]))
-            body = f"[ZH] {en}"
-            zh = ("；".join(prefix_parts) + "：" + body) if prefix_parts else body
+            if en.strip() == PAGE_BREAK_MARKER:
+                zh = PAGE_BREAK_MARKER
+            else:
+                zh = f"[ZH] {en}"
             out_blocks.append({"id": b["id"], "zh": zh})
         inp = sum(max(1, len(b["text_en"]) // 4) for b in blocks) + 80
         out = sum(max(1, len(x["zh"]) // 2) for x in out_blocks) + 20
-        return {"blocks": out_blocks, "new_terms": new_terms}, {
+        return {"blocks": out_blocks}, {
             "input_tokens": inp,
             "output_tokens": out,
         }
@@ -291,14 +240,10 @@ class BedrockTranslator:
             return self._client
         import boto3
 
-        # Prefer explicit env proxies (HTTPS_PROXY / HTTP_PROXY) for region-
-        # restricted networks; NO_PROXY stays in the process env for urllib3.
         config = botocore_client_config()
         if self.config.aws_profile:
             session = boto3.Session(profile_name=self.config.aws_profile)
         else:
-            # Default credential chain: env vars, shared config/credentials,
-            # SSO, instance/task role, etc.
             session = boto3.Session()
         self._client = session.client(
             "bedrock-runtime",
@@ -311,11 +256,10 @@ class BedrockTranslator:
         self,
         *,
         blocks: list[dict[str, str]],
-        glossary: list[dict[str, Any]],
         domain: str | None = None,
     ) -> tuple[dict[str, Any], dict[str, int]]:
         client = self._get_client()
-        user_text = build_user_payload(blocks, glossary, domain)
+        user_text = build_user_payload(blocks, domain)
         delay = 1.0
         last_err: Exception | None = None
         for attempt in range(self.config.max_retries):
@@ -341,7 +285,7 @@ class BedrockTranslator:
                     "input_tokens": int(usage.get("inputTokens") or 0),
                     "output_tokens": int(usage.get("outputTokens") or 0),
                 }
-            except Exception as e:  # noqa: BLE001 — retry throttling / transient
+            except Exception as e:  # noqa: BLE001
                 last_err = e
                 name = type(e).__name__
                 msg = str(e)
@@ -360,7 +304,6 @@ class BedrockTranslator:
                         "ConnectionClosedError",
                     }
                 )
-                # Also retry on HTTP 5xx via response meta when present
                 status = None
                 if hasattr(e, "response") and isinstance(e.response, dict):
                     status = e.response.get("ResponseMetadata", {}).get("HTTPStatusCode")

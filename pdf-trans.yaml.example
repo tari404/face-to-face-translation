@@ -6,10 +6,5 @@ pages: null
 concurrency: 4
 chunk_token_budget: 2500
 temperature: 0.2
-layout: hybrid
-output: chinese_only
-terminology:
-  first_mention: zh_en_paren
-font_sans: NotoSansCJKsc-Regular.otf
-font_serif: NotoSerifCJKsc-Regular.otf
+output: markdown
 domain: technical

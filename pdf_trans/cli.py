@@ -22,7 +22,11 @@ def _add_aws_args(p: argparse.ArgumentParser) -> None:
             "credential chain (env vars, default profile, instance/task role, etc.)."
         ),
     )
-    p.add_argument("--region", default=DEFAULT_REGION, help=f"AWS region (default {DEFAULT_REGION})")
+    p.add_argument(
+        "--region",
+        default=DEFAULT_REGION,
+        help=f"AWS region (default {DEFAULT_REGION})",
+    )
     p.add_argument(
         "--model-id",
         default=DEFAULT_MODEL_ID,
@@ -33,7 +37,9 @@ def _add_aws_args(p: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pdf-trans",
-        description="Translate English PDF pages to a Chinese-only PDF via Amazon Bedrock.",
+        description=(
+            "Translate English PDF pages to readable Chinese Markdown via Amazon Bedrock."
+        ),
     )
     parser.add_argument("--version", action="version", version=f"pdf-trans {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -42,7 +48,6 @@ def build_parser() -> argparse.ArgumentParser:
     init_p.add_argument("pdf", type=Path, help="Source English PDF")
     init_p.add_argument("--out", type=Path, required=True, help="Job output directory")
     init_p.add_argument("--pages", default=None, help="Page range, e.g. 10-30 or 1,5-7")
-    init_p.add_argument("--glossary", type=Path, default=None, help="Optional seed CSV (en,zh,note)")
     init_p.add_argument("--domain", default=None, help="Optional domain hint for the translator")
     init_p.add_argument("--concurrency", type=int, default=4)
     init_p.add_argument(
@@ -54,8 +59,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     run_p = sub.add_parser("run", help="Run or continue the translation pipeline")
     run_p.add_argument("job", type=Path, help="Job directory")
-    run_p.add_argument("--pages", default=None, help="Override page range (invalidates later stages)")
-    run_p.add_argument("--from", dest="from_stage", default=None, choices=["extract", "segment", "translate", "layout", "render"])
+    run_p.add_argument("--pages", default=None, help="Override page range")
+    run_p.add_argument(
+        "--from",
+        dest="from_stage",
+        default=None,
+        choices=["extract", "segment", "translate", "compose"],
+    )
     run_p.add_argument("--concurrency", type=int, default=None)
     run_p.add_argument("--dry-run", action="store_true", help="Force mock translator for this run")
     _add_aws_args(run_p)
@@ -78,7 +88,6 @@ def cmd_init(args: argparse.Namespace) -> int:
         args.pdf,
         args.out,
         pages=args.pages,
-        glossary=args.glossary,
         aws_profile=args.aws_profile,
         region=args.region,
         model_id=args.model_id,
@@ -110,6 +119,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         meta["concurrency"] = args.concurrency
     if args.dry_run:
         meta["dry_run"] = True
+    # Keep prompt_ver current for new runs
+    from pdf_trans import PROMPT_VER
+
+    meta["prompt_ver"] = PROMPT_VER
+    meta["output"] = "markdown"
 
     if args.pages:
         page_list = parse_pages(args.pages, int(meta["page_count"]))
@@ -119,7 +133,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     job.save_meta(meta)
     run_pipeline(job, from_stage=args.from_stage)
     print(format_status(job))
-    print(f"output={job.output_pdf if job.output_pdf.exists() else '(pending)'}")
+    print(f"output={job.output_md if job.output_md.exists() else '(pending)'}")
     return 0
 
 

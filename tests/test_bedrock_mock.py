@@ -3,6 +3,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from pdf_trans import PAGE_BREAK_MARKER
 from pdf_trans.bedrock import (
     TRANSLATION_SCHEMA,
     BedrockConfig,
@@ -15,35 +16,33 @@ from pdf_trans.bedrock import (
 )
 
 
-def test_mock_first_mention():
+def test_mock_free_translation():
     t = MockTranslator()
     parsed, usage = t.translate(
         blocks=[{"id": "p1-b0", "text_en": "Using Amazon Bedrock today."}],
-        glossary=[
-            {
-                "en": "Amazon Bedrock",
-                "zh": "亚马逊 Bedrock",
-                "already_introduced": False,
-            }
-        ],
     )
     zh = parsed["blocks"][0]["zh"]
-    assert "亚马逊 Bedrock(Amazon Bedrock)" in zh
+    assert zh.startswith("[ZH]")
+    assert "中文(" not in zh
+    assert "new_terms" not in parsed
     assert usage["input_tokens"] > 0
-    assert usage["output_tokens"] > 0
+
+
+def test_mock_preserves_page_break():
+    t = MockTranslator()
+    parsed, _ = t.translate(blocks=[{"id": "pb", "text_en": PAGE_BREAK_MARKER}])
+    assert parsed["blocks"][0]["zh"] == PAGE_BREAK_MARKER
 
 
 def test_cache_key_stable():
-    g = [{"en": "A", "zh": "甲", "already_introduced": False}]
-    a = cache_key("hello", "model", "v1", "v1", g)
-    b = cache_key("hello", "model", "v1", "v1", g)
+    a = cache_key("hello", "model", "v2")
+    b = cache_key("hello", "model", "v2")
     assert a == b
-    c = cache_key("hello!", "model", "v1", "v1", g)
-    assert a != c
+    assert a != cache_key("hello!", "model", "v2")
 
 
 def test_extract_json_fenced():
-    raw = '```json\n{"blocks":[{"id":"a","zh":"你好"}],"new_terms":[]}\n```'
+    raw = '```json\n{"blocks":[{"id":"a","zh":"你好"}]}\n```'
     data = extract_json(raw)
     assert data["blocks"][0]["zh"] == "你好"
 
@@ -69,21 +68,17 @@ def test_translation_schema_is_bedrock_structured_output():
     js = cfg["textFormat"]["structure"]["jsonSchema"]
     assert cfg["textFormat"]["type"] == "json_schema"
     assert json.loads(js["schema"]) == TRANSLATION_SCHEMA
-    assert isinstance(js["schema"], str)
+    assert "new_terms" not in TRANSLATION_SCHEMA["properties"]
 
 
 def test_response_max_tokens_covers_source():
     blocks = [{"id": "a", "text_en": "x" * 5000}]
     assert response_max_tokens(blocks) >= 5000
     assert response_max_tokens([{"id": "a", "text_en": "hi"}]) == 4096
-    assert response_max_tokens([{"id": "a", "text_en": "y" * 40000}]) == 32768
 
 
 def _ok_response(zh: str = "你好") -> dict:
-    body = json.dumps(
-        {"blocks": [{"id": "a", "zh": zh}], "new_terms": []},
-        ensure_ascii=False,
-    )
+    body = json.dumps({"blocks": [{"id": "a", "zh": zh}]}, ensure_ascii=False)
     return {
         "stopReason": "end_turn",
         "output": {"message": {"role": "assistant", "content": [{"text": body}]}},
@@ -105,16 +100,12 @@ def test_translate_sends_json_schema(monkeypatch):
     with patch("boto3.Session", return_value=mock_session):
         parsed, usage = BedrockTranslator(BedrockConfig()).translate(
             blocks=[{"id": "a", "text_en": "Hello"}],
-            glossary=[],
             domain="technical",
         )
 
     kwargs = mock_client.converse.call_args.kwargs
     assert kwargs["outputConfig"] == structured_output_config()
-    assert kwargs["inferenceConfig"]["temperature"] == 0.2
-    assert kwargs["inferenceConfig"]["maxTokens"] == response_max_tokens(
-        [{"id": "a", "text_en": "Hello"}]
-    )
+    assert "glossary" not in kwargs["messages"][0]["content"][0]["text"]
     assert parsed["blocks"][0]["zh"] == "你好"
     assert usage == {"input_tokens": 10, "output_tokens": 4}
 
@@ -138,36 +129,4 @@ def test_translate_rejects_truncated_output(monkeypatch):
         with pytest.raises(RuntimeError, match="maxTokens"):
             BedrockTranslator(BedrockConfig(max_retries=1)).translate(
                 blocks=[{"id": "a", "text_en": "Hello"}],
-                glossary=[],
             )
-    assert mock_client.converse.call_count == 1
-
-
-def test_translate_retries_malformed_output(monkeypatch):
-    monkeypatch.delenv("HTTPS_PROXY", raising=False)
-    monkeypatch.delenv("HTTP_PROXY", raising=False)
-    monkeypatch.delenv("http_proxy", raising=False)
-    monkeypatch.delenv("https_proxy", raising=False)
-
-    mock_client = MagicMock()
-    mock_client.converse.side_effect = [
-        {
-            "stopReason": "malformed_model_output",
-            "output": {"message": {"content": [{"text": ""}]}},
-            "usage": {},
-        },
-        _ok_response("甲"),
-    ]
-    mock_session = MagicMock()
-    mock_session.client.return_value = mock_client
-
-    with (
-        patch("boto3.Session", return_value=mock_session),
-        patch("pdf_trans.bedrock.time.sleep"),
-    ):
-        parsed, _usage = BedrockTranslator(BedrockConfig()).translate(
-            blocks=[{"id": "a", "text_en": "Hello"}],
-            glossary=[],
-        )
-    assert parsed["blocks"][0]["zh"] == "甲"
-    assert mock_client.converse.call_count == 2

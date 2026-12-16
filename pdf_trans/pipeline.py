@@ -1,15 +1,14 @@
-"""Orchestrate extract → segment → translate → layout → render."""
+"""Orchestrate extract → segment → translate → compose (Markdown)."""
 
 from __future__ import annotations
 
+from pdf_trans.compose import run_compose
 from pdf_trans.extract import run_extract
 from pdf_trans.job import Job
-from pdf_trans.layout import run_layout
-from pdf_trans.render import run_render
 from pdf_trans.segment import run_segment
 from pdf_trans.translate import run_translate
 
-STAGE_ORDER = ["extract", "segment", "translate", "layout", "render"]
+STAGE_ORDER = ["extract", "segment", "translate", "compose"]
 
 
 def _index(stage: str) -> int:
@@ -37,10 +36,8 @@ def run_pipeline(
             run_segment(job)
         elif stage == "translate":
             run_translate(job)
-        elif stage == "layout":
-            run_layout(job)
-        elif stage == "render":
-            run_render(job)
+        elif stage == "compose":
+            run_compose(job)
 
 
 def resume_pipeline(job: Job) -> None:
@@ -51,7 +48,10 @@ def resume_pipeline(job: Job) -> None:
     if phase in ("init",):
         run_pipeline(job)
         return
-    # Resume from the current incomplete phase
+    # Map legacy PDF stages onto compose
+    if phase in ("layout", "render"):
+        run_pipeline(job, from_stage="compose")
+        return
     if phase not in STAGE_ORDER:
         run_pipeline(job)
         return
